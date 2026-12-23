@@ -8,10 +8,11 @@ import sys
 import time
 
 from . import NoDeviceError, __version__, open_headset
+from . import firmware as fw
 from . import protocol as p
-from .headset import HeadsetTimeout, Status
+from .headset import Headset, HeadsetTimeout, Status
 from .protocol import ProtocolError
-from .transport import TransportError, list_audeze_nodes, list_devices
+from .transport import HidrawTransport, TransportError, list_audeze_nodes, list_devices, reset_usb
 
 
 def _route(text: str) -> int:
@@ -24,9 +25,11 @@ def _route(text: str) -> int:
 def _fmt_status(s: Status) -> str:
     lines = []
     if not s.headset_reachable:
-        lines.append("Headset:        not reachable (switched off or out of range?)")
+        lines.append("Headset:        " + (
+            "the dongle isn't answering at all. Replug it, or run 'maxwellctl reset'"
+            if s.dongle_answers is False else "not reachable (switched off or out of range?)"))
         return "\n".join(lines)
-    lines.append(f"Battery:        {s.battery}%")
+    lines.append("Battery:        " + ("no answer" if s.battery is None else f"{s.battery}%"))
     if s.mic_muted is not None:
         lines.append(f"Microphone:     {'muted' if s.mic_muted else 'live'}")
     if s.eq_preset is not None:
@@ -122,7 +125,11 @@ def build_parser() -> argparse.ArgumentParser:
     ao.add_argument("minutes", nargs="?", type=int, help=f"one of {p.AUTO_OFF_MINUTES} (0 = never)")
 
     sub.add_parser("chatmix", help="print game/chat mix (set with the wheel on the headset)")
-    sub.add_parser("firmware", help="print firmware versions")
+    fwp = sub.add_parser("firmware", help="print firmware versions")
+    fwp.add_argument("--check", action="store_true",
+                     help="compare with the newest version Audeze lists online (installs nothing)")
+    sub.add_parser("doctor", help="test the connection step by step and print a report")
+    sub.add_parser("reset", help="reset the dongle's USB port (like replugging it; audio drops briefly)")
 
     mon = sub.add_parser("monitor", help="print messages the device sends on its own "
                                          "(press headset buttons while this runs)")
@@ -162,6 +169,23 @@ def main(argv=None) -> int:
                 print("  " + n)
         return 0
 
+    if cmd == "doctor":
+        return _doctor()
+
+    if cmd == "reset":
+        devices = [d for d in list_devices() if not args.device or d.path == args.device]
+        target = next((d for d in devices if not d.is_direct_usb), None)
+        if target is None:
+            print("error: no dongle found", file=sys.stderr)
+            return 2
+        try:
+            reset_usb(target.path)
+        except TransportError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        print(f"Reset {target.model}. Give it a few seconds, then run 'maxwellctl status'.")
+        return 0
+
     try:
         headset, info = open_headset(args.device, args.route)
     except (NoDeviceError, TransportError) as e:
@@ -180,6 +204,42 @@ def main(argv=None) -> int:
         return 130
     finally:
         headset.close()
+
+
+def _doctor() -> int:
+    """Ask each device a few read-only questions on both routes, and time the answers."""
+    print(f"maxwell-control {__version__}")
+    print("Audeze hidraw nodes:")
+    for n in list_audeze_nodes() or ["none"]:
+        print("  " + n)
+    healthy = False
+    for d in list_devices():
+        print(f"\n{d.path}  {d.vendor_id:04x}:{d.product_id:04x}  {d.model}  interface {d.interface}")
+        try:
+            transport = HidrawTransport(d.path)
+        except TransportError as e:
+            print(f"  {e}")
+            continue
+        h = Headset(transport)
+        try:
+            for route, name in ((p.ROUTE_LOCAL, "0x00 (this device)"), (p.ROUTE_HEADSET, "0x80 (via dongle)")):
+                h.route = route
+                print(f"  route {name}")
+                for what, ask in (("firmware", h.firmware), ("battery", h.battery),
+                                  ("eq preset", h.eq_preset), ("mic muted", h.mic_muted)):
+                    start = time.monotonic()
+                    try:
+                        answer = str(ask())
+                        healthy = healthy or route == d.default_route
+                    except (HeadsetTimeout, ProtocolError) as e:
+                        answer = "no answer" if isinstance(e, HeadsetTimeout) else str(e)
+                    print(f"    {what:<10} {answer}  [{time.monotonic() - start:.2f}s]")
+        except TransportError as e:
+            print(f"    stopped: {e}")
+        finally:
+            print(f"  failed USB reads: {transport.poll_errors}")
+            h.close()
+    return 0 if healthy else 3
 
 
 def _run(cmd, args, h, info) -> int:
@@ -252,10 +312,26 @@ def _run(cmd, args, h, info) -> int:
         return 0
 
     if cmd == "firmware":
-        print(f"Headset: {h.firmware()}")
-        if h.route == p.ROUTE_HEADSET:
-            print(f"Dongle:  {h.firmware(p.ROUTE_LOCAL)}")
-        return 0
+        versions = {}
+        for name, route in (("Headset", None), ("Dongle", p.ROUTE_LOCAL)):
+            if name == "Dongle" and h.route != p.ROUTE_HEADSET:
+                continue
+            try:
+                versions[name] = h.firmware(route)
+            except HeadsetTimeout:
+                versions[name] = None
+        newest = None
+        if args.check:
+            try:
+                newest = fw.fetch_newest(info.product_id)
+            except (OSError, ValueError) as e:
+                print(f"error: could not check for updates: {e}", file=sys.stderr)
+        for name, version in versions.items():
+            print(f"{name + ':':<9}{version or 'no answer'}"
+                  + (f"  ({fw.compare(version, newest)})" if newest else ""))
+        if newest:
+            print(f"Changelog: {fw.CHANGELOGS[fw.PRODUCT_TRACK[info.product_id]]}")
+        return 1 if None in versions.values() or (args.check and not newest) else 0
 
     if cmd == "monitor":
         print(f"Listening for {args.seconds:.0f}s on {info.path}. Press buttons / turn wheels on "

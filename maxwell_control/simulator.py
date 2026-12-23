@@ -5,6 +5,7 @@ behaviour beyond that."""
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
 from typing import Deque, Dict, List
 
 from . import protocol as p
@@ -56,6 +57,12 @@ class SimulatedHeadset:
             # Like the real dongle: length 0 with stale bytes behind it.
             report[3:6] = b"\x05\x5b\xff"
         return bytes(report)
+
+    def read_interrupt_reports(self) -> List[bytes]:
+        return []
+
+    def session(self):
+        return nullcontext()
 
     def close(self) -> None:
         pass

@@ -5,15 +5,18 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Protocol
+from typing import Callable, ContextManager, Dict, List, Optional, Protocol
 
 from . import protocol as p
 from .protocol import Message, MessageStream, ProtocolError
+from .transport import DeviceGone, TransportError
 
 
 class Transport(Protocol):
     def write(self, report: bytes) -> None: ...
     def get_input_report(self) -> bytes: ...
+    def read_interrupt_reports(self) -> List[bytes]: ...
+    def session(self) -> ContextManager[None]: ...
     def close(self) -> None: ...
 
 
@@ -42,10 +45,10 @@ class Status:
     headset_firmware: Optional[str] = None
     dongle_firmware: Optional[str] = None
     errors: Dict[str, str] = field(default_factory=dict)
-
-    @property
-    def headset_reachable(self) -> bool:
-        return self.battery is not None
+    headset_reachable: bool = False
+    # Only checked when the headset doesn't answer. False means the dongle ignores even questions
+    # about itself: the known "stuck dongle" state that a replug clears (HeadsetControl #573).
+    dongle_answers: Optional[bool] = None
 
 
 class Headset:
@@ -55,6 +58,8 @@ class Headset:
 
     POLL_INTERVAL = 0.05
     TIMEOUT = 1.25
+    # Battery and firmware reply twice (acknowledgement, then result), so they get longer
+    RESULT_TIMEOUT = 2.0
     READ_ATTEMPTS = 3
 
     def __init__(self, transport: Transport, route: int = p.ROUTE_HEADSET,
@@ -69,12 +74,23 @@ class Headset:
 
     # -- core -----------------------------------------------------------------------------------
 
+    def _drain(self) -> None:
+        """Throw away late replies to earlier requests, so an old one isn't taken for the answer."""
+        empty = 0
+        for _ in range(32):
+            got = bool(p.report_fragment(self.transport.get_input_report()))
+            got = bool(self.transport.read_interrupt_reports()) or got
+            empty = 0 if got else empty + 1
+            if empty >= 2:
+                return
+
     def _await(self, accept: Callable[[Message], bool], timeout: float,
                collect: Optional[List[Message]] = None) -> Message:
         deadline = time.monotonic() + timeout
-        stream = MessageStream()
+        # One stream per source, so fragments of the two never get mixed into one message.
+        polled, interrupt = MessageStream(), MessageStream()
         while True:
-            for msg in stream.pop_all():
+            for msg in polled.pop_all() + interrupt.pop_all():
                 if collect is not None:
                     collect.append(msg)
                 if accept(msg):
@@ -84,20 +100,25 @@ class Headset:
             if time.monotonic() >= deadline:
                 raise HeadsetTimeout("no reply from the headset (is it switched on and in range?)")
             time.sleep(self.POLL_INTERVAL)
-            stream.feed(p.report_fragment(self.transport.get_input_report()))
+            polled.feed(p.report_fragment(self.transport.get_input_report()))
+            for report in self.transport.read_interrupt_reports():
+                interrupt.feed(p.report_fragment(report))
 
     def request(self, body: bytes, accept: Callable[[Message], bool], attempts: int = 1,
                 timeout: Optional[float] = None, route: Optional[int] = None) -> Message:
         reports = p.build_reports(p.build_message(p.TYPE_REQUEST, body),
                                   self.route if route is None else route)
-        with self._lock:
+        with self._lock, self.transport.session():
+            self._drain()
             last: Exception = HeadsetTimeout("no reply")
             for _ in range(max(1, attempts)):
-                for report in reports:
-                    self.transport.write(report)
                 try:
+                    for report in reports:
+                        self.transport.write(report)
                     return self._await(accept, self.TIMEOUT if timeout is None else timeout)
-                except HeadsetTimeout as e:
+                except DeviceGone:
+                    raise
+                except (HeadsetTimeout, TransportError) as e:
                     last = e
             raise last
 
@@ -106,7 +127,8 @@ class Headset:
         reports = p.build_reports(p.build_message(p.TYPE_REQUEST, body),
                                   self.route if route is None else route)
         seen: List[Message] = []
-        with self._lock:
+        with self._lock, self.transport.session():
+            self._drain()
             for report in reports:
                 self.transport.write(report)
             try:
@@ -118,7 +140,7 @@ class Headset:
     def listen(self, duration: float) -> List[Message]:
         """Collect whatever the device sends without asking (for discovering notifications)."""
         seen: List[Message] = []
-        with self._lock:
+        with self._lock, self.transport.session():
             try:
                 self._await(lambda m: False, duration, collect=seen)
             except HeadsetTimeout:
@@ -147,14 +169,15 @@ class Headset:
 
     # -- features -------------------------------------------------------------------------------
 
-    def battery(self) -> Optional[int]:
+    def battery(self, attempts: int = 2) -> Optional[int]:
         """Battery percent, or None if the headset refused the request."""
-        msg = self.request(p.battery_body(), p.is_battery_final, attempts=self.READ_ATTEMPTS)
+        msg = self.request(p.battery_body(), p.is_battery_final, attempts=attempts,
+                           timeout=self.RESULT_TIMEOUT)
         return p.parse_battery(msg)
 
-    def firmware(self, route: Optional[int] = None) -> str:
-        msg = self.request(p.firmware_body(), p.is_firmware_result, attempts=self.READ_ATTEMPTS,
-                           route=route)
+    def firmware(self, route: Optional[int] = None, attempts: int = 2) -> str:
+        msg = self.request(p.firmware_body(), p.is_firmware_result, attempts=attempts,
+                           timeout=self.RESULT_TIMEOUT, route=route)
         return p.parse_firmware(msg)
 
     def mic_muted(self) -> bool:
@@ -225,6 +248,30 @@ class Headset:
 
     # -- snapshot -------------------------------------------------------------------------------
 
+    def answers(self, try_battery: bool = True) -> bool:
+        """Whether the headset replies at all. Asks for the EQ preset, then the battery: one
+        unanswered question doesn't mean the headset is off."""
+        def eq():
+            return self.request(p.read_key_body(p.KEY_EQ_PRESET),
+                                lambda m: p.is_read_key_reply(m, p.KEY_EQ_PRESET))
+
+        for ask in (eq, lambda: self.battery(attempts=1)) if try_battery else (eq,):
+            try:
+                ask()
+                return True
+            except ProtocolError:
+                return True  # a refusal is an answer
+            except HeadsetTimeout:
+                pass
+        return False
+
+    def dongle_answers(self) -> bool:
+        try:
+            self.firmware(p.ROUTE_LOCAL, attempts=1)
+            return True
+        except (HeadsetTimeout, ProtocolError):
+            return False
+
     def status(self, include_firmware: bool = False) -> Status:
         s = Status()
 
@@ -236,9 +283,12 @@ class Headset:
                 return None
 
         s.battery = attempt("battery", self.battery)
-        if s.battery is None:
-            # The headset doesn't answer while switched off; skip the rest instead of waiting
-            # several seconds per field.
+        # The headset doesn't answer while switched off. Skip the rest then, instead of waiting
+        # several seconds per field, but only after a second question went unanswered too.
+        s.headset_reachable = s.battery is not None or self.answers(try_battery=False)
+        if not s.headset_reachable:
+            if self.route == p.ROUTE_HEADSET:
+                s.dongle_answers = self.dongle_answers()
             return s
         s.mic_muted = attempt("mic", self.mic_muted)
         s.eq_preset = attempt("eq_preset", self.eq_preset)

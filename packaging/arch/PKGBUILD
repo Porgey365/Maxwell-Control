@@ -3,7 +3,7 @@
 # makepkg clones the checkout's committed state, so commit local changes first.
 
 pkgname=maxwell-control
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Status and settings for Audeze Maxwell / Maxwell 2 (ANC) headsets"
 arch=('any')

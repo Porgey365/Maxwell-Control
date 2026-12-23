@@ -5,15 +5,16 @@ It has a GTK 4 / libadwaita window with a system-tray icon, and a `maxwellctl` c
 
 ![Maxwell Control window (running against the built-in simulator)](docs/screenshot.png)
 
-> **Status: untested on real hardware.** Everything here is built from protocol documentation
-> published by other projects (see [Where the protocol comes from](#where-the-protocol-comes-from)).
-> Nobody has publicly confirmed that the Maxwell 2 ANC answers this protocol yet. The app has only
-> been run against its own simulated headset. Please report what works and what doesn't.
+> **Status: early.** Everything here is built from protocol documentation published by other
+> projects (see [Where the protocol comes from](#where-the-protocol-comes-from)) and tested against
+> a simulated headset. One Maxwell 2 ANC owner has confirmed battery readings over this protocol
+> with HeadsetControl ([#636](https://github.com/Sapd/HeadsetControl/issues/636)). The other
+> settings haven't been publicly confirmed on the ANC model. Please report what works and what doesn't.
 
 ## What it can do
 
 The **Confidence** column says how well each feature is backed by the sources. *Confirmed* means
-on Maxwell 2 hardware (non-ANC) by at least one source. No row is confirmed on the ANC model.
+on Maxwell 2 hardware (non-ANC) by at least one source. On the ANC model, only battery is confirmed.
 
 | Feature | Read | Change | Confidence |
 |---|---|---|---|
@@ -34,9 +35,8 @@ limiter, per-channel gain, custom EQ curve editing, and firmware updates.
 ### About ANC control
 
 I couldn't find any documentation of how the ANC on/off/transparency setting is read or changed
-over USB, in any public project, as of 23 Nov 2026. The HeadsetControl device request for the ANC
-model ([#636](https://github.com/Sapd/HeadsetControl/issues/636)) is still open and lists no
-commands. The app doesn't guess, because sending unknown write commands to the headset could
+over USB, in any public project, as of 23 Dec 2026. The HeadsetControl device request for the ANC
+model ([#636](https://github.com/Sapd/HeadsetControl/issues/636)) lists no ANC commands. The app doesn't guess, because sending unknown write commands to the headset could
 change settings unpredictably.
 
 You can help find it using two **read-only** tools:
@@ -131,7 +131,9 @@ maxwellctl sidetone [on|off|LEVEL]
 maxwellctl voice-prompts [0-15]
 maxwellctl auto-off [0|5|10|15|30|45|60|90|120|240|360]
 maxwellctl chatmix
-maxwellctl firmware
+maxwellctl firmware [--check]     # --check compares with Audeze's list online; installs nothing
+maxwellctl doctor                 # test the connection step by step (good for bug reports)
+maxwellctl reset                  # reset the dongle's USB port, like replugging it
 maxwellctl list                   # detected devices and all Audeze hidraw nodes
 maxwellctl monitor                # print messages the headset sends on its own
 maxwellctl scan [--save F] [--compare F]   # experimental, read-only
@@ -151,26 +153,40 @@ For example, battery in a status bar (waybar, polybar, …): `maxwellctl battery
   `lsusb -v -d 3329:`.
 - **Permission denied**: the udev rule isn't active. Install it, then replug the dongle.
 - **"Headset not responding"**: the dongle answers, but the headset is off, out of range, or
-  re-pairing. Other projects also report a dongle that gets stuck returning empty replies until
-  it's replugged (HeadsetControl #460, #573).
-- **Don't run this alongside other tools that talk to the dongle** (HeadsetControl, Audeze HQ in
-  a VM, …). Replies carry no sequence number, so two programs polling at once can steal each
-  other's replies.
+  re-pairing. The app keeps checking and picks it up by itself.
+- **"The dongle has stopped answering"**: a known fault where the dongle still plays audio but
+  ignores every question, even about itself (HeadsetControl #460, #573). Replugging it fixes it.
+  `maxwellctl reset` or the **Reset dongle** button does nearly the same from software, but it doesn't
+  cut the power, and nobody has confirmed that it always helps.
+- **Still unreliable?** Run `maxwellctl doctor` while it's misbehaving and include the output in your
+  report. It only sends read requests.
+- **Other tools that talk to the dongle** (HeadsetControl, Audeze HQ in a VM, …) can steal this app's
+  replies, and the other way round. The window and `maxwellctl` take turns, so those two are safe
+  to use together.
+
+## Firmware
+
+**Check for update** in the window, or `maxwellctl firmware --check`, compares your versions with the
+list Audeze publishes for your model. It downloads that list and nothing else, and it doesn't install
+anything. For the ANC model the only public list is Audeze's *rollback* list, so check the
+[ANC changelog](https://www.audeze.com/pages/maxwell-2-anc-firmware-changelogs) too.
+
+Never install regular Maxwell 2 firmware on the ANC model. They use the same chips, so the package
+itself doesn't stop you, but they are different firmware.
 
 ## Supported product IDs
 
 | USB ID | Device | Source |
 |---|---|---|
-| `3329:4ba9` | Maxwell 2 ANC, PlayStation dongle | User reports: HeadsetControl #636, audezeforlinux #4 |
+| `3329:4ba9` | Maxwell 2 ANC, PlayStation dongle | HeadsetControl |
 | `3329:4ba8` | Maxwell 2 ANC, Xbox dongle | User report: audezeforlinux #3 |
 | `3329:4b29` / `4b28` | Maxwell 2, PlayStation / Xbox dongle | HeadsetControl |
 | `3329:4b2a` / `4b2e` | Maxwell 2, USB-C | audezeforlinux |
 | `3329:4b19` / `4b18` | Maxwell, PlayStation / Xbox dongle | HeadsetControl |
 
 Any other `3329` device with the `0xFF13` control collection is also picked up. The ANC model's
-**USB-C** product id isn't published anywhere. For unknown ids the app *guesses* the routing byte
-(`0x80` = through the dongle). If a USB-C-connected headset doesn't answer, try
-`maxwellctl --route local status`.
+**USB-C** product id isn't published anywhere. For unknown ids the app tries both routing bytes
+(`0x80` = through the dongle, `0x00` = direct) and keeps the one that answers.
 
 ## Where the protocol comes from
 
@@ -196,7 +212,7 @@ python -m pytest              # protocol + logic tests against the simulator
 ```
 
 Layout: `protocol.py` (bytes only), `transport.py` (hidraw/sysfs), `headset.py` (features),
-`cli.py`, `gui.py`, `tray.py` (StatusNotifierItem + dbusmenu over Gio),
+`firmware.py` (update check), `cli.py`, `gui.py`, `tray.py` (StatusNotifierItem + dbusmenu over Gio),
 `simulator.py` (fake headset for tests / `MAXWELL_SIMULATE`).
 
 ## License

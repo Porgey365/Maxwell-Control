@@ -2,7 +2,8 @@
 
 Uses only the standard library: sysfs for discovery, os.write for output reports and the
 HIDIOCGINPUT ioctl (a USB GET_REPORT) to poll input report 0x07, which is how HeadsetControl
-reads replies (hid_get_input_report).
+reads replies (hid_get_input_report). Replies that arrive on the interrupt endpoint are read too,
+as audezeforlinux does.
 """
 
 from __future__ import annotations
@@ -11,8 +12,12 @@ import errno
 import fcntl
 import glob
 import os
+import re
+import select
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Iterator, List, Optional
 
 from .protocol import REPORT_ID_IN, REPORT_SIZE, ROUTE_HEADSET, ROUTE_LOCAL
 
@@ -31,10 +36,19 @@ KNOWN_PRODUCTS = {
     0x4B2A: ("Maxwell 2 (USB-C)", False),               # audezeforlinux
     0x4B2E: ("Maxwell 2 (USB-C)", False),               # audezeforlinux
     0x4BA8: ("Maxwell 2 ANC (Xbox dongle, reported)", True),         # audezeforlinux issue #3
-    0x4BA9: ("Maxwell 2 ANC (PlayStation dongle, reported)", True),  # HeadsetControl #636, audezeforlinux #4
+    0x4BA9: ("Maxwell 2 ANC (PlayStation dongle)", True),  # HeadsetControl (#636: battery confirmed by an owner)
 }
 
-DEVICE_GONE_ERRNOS = (errno.ENODEV, errno.EIO, errno.EBADF, errno.ENOENT, errno.EPIPE, errno.ESHUTDOWN)
+# Errors that mean the hidraw node itself is gone. EPIPE, EIO, ETIMEDOUT and the like are NOT here:
+# a single control transfer can stall or time out while the device is still plugged in.
+DEVICE_GONE_ERRNOS = (errno.ENODEV, errno.EBADF, errno.ENOENT, errno.ESHUTDOWN)
+
+# Consecutive failed polls before giving up on an open node (about 1.5 s at 50 ms per poll)
+MAX_POLL_FAILURES = 30
+# How long to wait for another maxwellctl / maxwell-control process to finish its request
+LOCK_TIMEOUT = 8.0
+
+USBDEVFS_RESET = (ord("U") << 8) | 20  # _IO('U', 20)
 
 
 class TransportError(Exception):
@@ -88,6 +102,11 @@ class DeviceInfo:
         return self.product_id in KNOWN_PRODUCTS
 
     @property
+    def is_direct_usb(self) -> bool:
+        known = KNOWN_PRODUCTS.get(self.product_id)
+        return bool(known) and not known[1]
+
+    @property
     def default_route(self) -> int:
         known = KNOWN_PRODUCTS.get(self.product_id)
         if known:
@@ -105,10 +124,18 @@ def _read(path: str) -> Optional[bytes]:
         return None
 
 
+def _nodes(sysfs_root: str) -> List[str]:
+    """hidraw directories in numeric order (hidraw2 before hidraw10)."""
+    def number(path: str) -> int:
+        m = re.search(r"(\d+)$", path)
+        return int(m.group(1)) if m else 0
+    return sorted(glob.glob(os.path.join(sysfs_root, "hidraw*")), key=number)
+
+
 def list_devices(sysfs_root: str = "/sys/class/hidraw") -> List[DeviceInfo]:
     """All Audeze hidraw nodes that expose the control collection (usage page 0xFF13)."""
     found = []
-    for node in sorted(glob.glob(os.path.join(sysfs_root, "hidraw*"))):
+    for node in _nodes(sysfs_root):
         uevent = _read(os.path.join(node, "device", "uevent"))
         if not uevent:
             continue
@@ -139,7 +166,7 @@ def list_devices(sysfs_root: str = "/sys/class/hidraw") -> List[DeviceInfo]:
 def list_audeze_nodes(sysfs_root: str = "/sys/class/hidraw") -> List[str]:
     """Every Audeze hidraw node, with or without the control collection (for diagnostics)."""
     out = []
-    for node in sorted(glob.glob(os.path.join(sysfs_root, "hidraw*"))):
+    for node in _nodes(sysfs_root):
         uevent = (_read(os.path.join(node, "device", "uevent")) or b"").decode(errors="replace")
         if f":0000{AUDEZE_VID:04X}:" in uevent.upper():
             descriptor = _read(os.path.join(node, "device", "report_descriptor")) or b""
@@ -153,8 +180,10 @@ class HidrawTransport:
 
     def __init__(self, path: str) -> None:
         self.path = path
+        self._poll_failures = 0
+        self.poll_errors = 0  # total, for diagnostics
         try:
-            self._fd = os.open(path, os.O_RDWR)
+            self._fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
         except PermissionError as e:
             raise TransportError(
                 f"No permission to open {path}. Install the udev rule (see README) and replug "
@@ -162,6 +191,32 @@ class HidrawTransport:
             ) from e
         except OSError as e:
             raise TransportError(f"Cannot open {path}: {e.strerror}") from e
+
+    @contextmanager
+    def session(self) -> Iterator[None]:
+        """Hold the device for one request. Replies carry no sequence number, so two of our own
+        processes (the window and a status-bar script, say) would otherwise take each other's."""
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno == errno.EBADF:
+                    raise DeviceGone(str(e)) from e
+                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                    break  # advisory only: carry on without it
+                if time.monotonic() >= deadline:
+                    raise TransportError(f"{self.path} is busy (another Maxwell Control process?)") from e
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if self._fd >= 0:
+                try:
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
     def write(self, report: bytes) -> None:
         try:
@@ -172,6 +227,8 @@ class HidrawTransport:
             raise TransportError(f"write failed: {e.strerror}") from e
 
     def get_input_report(self) -> bytes:
+        """Poll once with GET_REPORT. A failed transfer counts as "nothing yet"; only a missing
+        node, or MAX_POLL_FAILURES failures in a row, is an error."""
         buf = bytearray(REPORT_SIZE)
         buf[0] = REPORT_ID_IN
         try:
@@ -179,8 +236,32 @@ class HidrawTransport:
         except OSError as e:
             if e.errno in DEVICE_GONE_ERRNOS:
                 raise DeviceGone(str(e)) from e
-            raise TransportError(f"GET_REPORT failed: {e.strerror}") from e
+            self.poll_errors += 1
+            self._poll_failures += 1
+            if self._poll_failures >= MAX_POLL_FAILURES:
+                self._poll_failures = 0
+                raise TransportError(f"GET_REPORT keeps failing: {e.strerror}") from e
+            return b""
+        self._poll_failures = 0
         return bytes(buf[:n]) if isinstance(n, int) and 0 < n <= REPORT_SIZE else bytes(buf)
+
+    def read_interrupt_reports(self) -> List[bytes]:
+        """Reports 0x07 that arrived on the interrupt endpoint since the last call."""
+        out: List[bytes] = []
+        for _ in range(64):  # the kernel queues at most 64 reports per open file
+            try:
+                if not select.select([self._fd], [], [], 0)[0]:
+                    break
+                data = os.read(self._fd, 64)
+            except BlockingIOError:
+                break
+            except (OSError, ValueError) as e:
+                raise DeviceGone(str(e)) from e  # hidraw reads fail only once the node is gone
+            if not data:
+                break
+            if data[0] == REPORT_ID_IN:
+                out.append(data)
+        return out
 
     def close(self) -> None:
         if self._fd >= 0:
@@ -188,3 +269,34 @@ class HidrawTransport:
                 os.close(self._fd)
             finally:
                 self._fd = -1
+
+
+def usb_device_node(hidraw_path: str, sysfs_root: str = "/sys/class/hidraw") -> Optional[str]:
+    """/dev/bus/usb/BBB/DDD of the USB device behind a hidraw node, or None."""
+    d = os.path.realpath(os.path.join(sysfs_root, os.path.basename(hidraw_path), "device"))
+    while d != os.path.dirname(d):
+        bus, dev = _read(os.path.join(d, "busnum")), _read(os.path.join(d, "devnum"))
+        if bus and dev:
+            return f"/dev/bus/usb/{int(bus):03d}/{int(dev):03d}"
+        d = os.path.dirname(d)
+    return None
+
+
+def reset_usb(hidraw_path: str) -> None:
+    """Reset the USB port the device is on: like replugging it, except the power isn't cut.
+    Only ever done when the user asks, as it interrupts audio."""
+    node = usb_device_node(hidraw_path)
+    if not node:
+        raise TransportError(f"No USB device found behind {hidraw_path}.")
+    try:
+        fd = os.open(node, os.O_WRONLY)
+    except OSError as e:
+        raise TransportError(f"Cannot open {node}: {e.strerror}. Update the udev rule, or replug the "
+                             "dongle by hand.") from e
+    try:
+        fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+    except OSError as e:
+        if e.errno != errno.ENODEV:  # ENODEV: it re-enumerated, which is what we wanted
+            raise TransportError(f"USB reset failed: {e.strerror}") from e
+    finally:
+        os.close(fd)

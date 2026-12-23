@@ -98,6 +98,7 @@ def headset(sim, monkeypatch):
     h = Headset(sim)
     monkeypatch.setattr(Headset, "POLL_INTERVAL", 0)
     monkeypatch.setattr(Headset, "TIMEOUT", 0.05)
+    monkeypatch.setattr(Headset, "RESULT_TIMEOUT", 0.05)
     return h
 
 
@@ -120,8 +121,9 @@ def test_headset_off_is_reported_quickly(headset, sim):
     s = headset.status()
     assert not s.headset_reachable
     assert "battery" in s.errors
-    # Only the battery request was retried; nothing else was attempted.
-    assert all(r[:2] == p.CMD_BATTERY for r in sim.requests)
+    # A second question is asked before giving up, but not the whole list.
+    assert {r[:2] for r in sim.requests} == {p.CMD_BATTERY, p.CMD_READ_KEY, p.CMD_FIRMWARE}
+    assert s.dongle_answers is True
 
 
 def test_sidetone_toggle_written_only_when_state_differs(headset, sim):
