@@ -30,7 +30,7 @@ on Maxwell 2 hardware (non-ANC) by at least one source. On the ANC model, only b
 | **ANC / transparency mode** | ✗ | ✗ | **Unknown.** No public source documents the command (see below) |
 
 Not included because the sources mark them as unverified or broken on the Maxwell 2: volume
-limiter, per-channel gain, custom EQ curve editing, and firmware updates.
+limiter, per-channel gain, and custom EQ curve editing.
 
 ### About ANC control
 
@@ -132,6 +132,7 @@ maxwellctl voice-prompts [0-15]
 maxwellctl auto-off [0|5|10|15|30|45|60|90|120|240|360]
 maxwellctl chatmix
 maxwellctl firmware [--check]     # --check compares with Audeze's list online; installs nothing
+maxwellctl firmware --test|--install headset|dongle   # experimental, see Firmware
 maxwellctl doctor                 # test the connection step by step (good for bug reports)
 maxwellctl reset                  # reset the dongle's USB port, like replugging it
 maxwellctl list                   # detected devices and all Audeze hidraw nodes
@@ -167,12 +168,43 @@ For example, battery in a status bar (waybar, polybar, …): `maxwellctl battery
 ## Firmware
 
 **Check for update** in the window, or `maxwellctl firmware --check`, compares your versions with the
-list Audeze publishes for your model. It downloads that list and nothing else, and it doesn't install
-anything. For the ANC model the only public list is Audeze's *rollback* list, so check the
-[ANC changelog](https://www.audeze.com/pages/maxwell-2-anc-firmware-changelogs) too.
+list Audeze publishes for your model. For the ANC model the only public list is Audeze's *rollback*
+list, so check the [ANC changelog](https://www.audeze.com/pages/maxwell-2-anc-firmware-changelogs) too.
 
-Never install regular Maxwell 2 firmware on the ANC model. They use the same chips, so the package
-itself doesn't stop you, but they are different firmware.
+### Installing updates (experimental, Maxwell 2 ANC only)
+
+> **Nobody has reported doing this on a Maxwell 2 ANC, or updating any headset through the dongle.**
+> This code has only run against a simulated device. The same steps were confirmed by audezeforlinux on
+> a *regular* Maxwell 2 (headset over USB-C, and dongle).
+
+It works in two stages, and the second is locked until the first has passed on your device:
+
+```sh
+maxwellctl firmware --test headset      # copy the update over and verify it; installs nothing
+maxwellctl firmware --install headset   # the same again, then install
+maxwellctl firmware --test dongle       # then the dongle
+maxwellctl firmware --install dongle
+```
+
+Or use **Check for update**, then **Update…** in the window.
+
+- **The test** writes to a staging area that is separate from the running firmware, reads every byte
+  back and has the device check it. On the regular Maxwell 2 a package left there was ignored, also
+  after a restart. You can cancel at any point.
+- **The install** can't be cancelled once it starts. If the device loses power during it, it may stop
+  working, and no way to repair that is known.
+- **Custom EQ curves** were reset to flat by a headset update on the regular model. This app can't back
+  them up, so note them down first.
+- **Order:** headset first. It can only be reached through the dongle, so if different versions
+  couldn't connect, the dongle could still be updated afterwards, but not the other way round.
+- **Power:** take the headset off the charger. It needs 50% battery. The app can't tell when a wall
+  charger is connected, and readings run high while charging.
+- **Refused:** other models, versions it doesn't know, downgrades, and a staging area that overlaps
+  installed firmware. The dongle has to be plugged in; updating over USB-C isn't supported, because
+  the ANC model's USB-C id is unknown.
+- **Which files:** only Audeze's v1.0.5.7 packages, by SHA-256. The files aren't signed, and nothing
+  in them tells ANC firmware from regular Maxwell 2 firmware, so each new version has to be
+  inspected and added to `updater.py` first.
 
 ## Supported product IDs
 
@@ -198,7 +230,8 @@ The app doesn't reuse other projects' code. It reimplements the protocol as thes
   semantics, request pacing and the auto-off encoding.
 - **audezeforlinux** (MIT), [`docs/PROTOCOL.md`](https://github.com/junaydirfan/audezeforlinux/blob/master/docs/PROTOCOL.md),
   which marks each item CONFIRMED / HYPOTHESIS. It's the source for firmware version queries,
-  write status codes and the ANC product ids.
+  write status codes, the ANC product ids and the firmware update steps (`docs/FIRMWARE.md`).
+- **race-toolkit**, `librace/`: a second, independent source for the firmware update commands.
 
 Summary: 62-byte HID output report `0x06` / input report `0x07` (polled with `HIDIOCGINPUT`) on the
 interface with usage page `0xFF13`. Each report is `<id> <len> <route> <fragment>`, and the
@@ -212,7 +245,8 @@ python -m pytest              # protocol + logic tests against the simulator
 ```
 
 Layout: `protocol.py` (bytes only), `transport.py` (hidraw/sysfs), `headset.py` (features),
-`firmware.py` (update check), `cli.py`, `gui.py`, `tray.py` (StatusNotifierItem + dbusmenu over Gio),
+`firmware.py` (update check), `fota.py` (update protocol and package files), `updater.py`
+(test and install), `cli.py`, `gui.py`, `tray.py` (StatusNotifierItem + dbusmenu over Gio),
 `simulator.py` (fake headset for tests / `MAXWELL_SIMULATE`).
 
 ## License

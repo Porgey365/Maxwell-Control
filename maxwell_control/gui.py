@@ -17,6 +17,7 @@ from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 from . import NoDeviceError, __version__, open_headset  # noqa: E402
 from . import firmware as fw  # noqa: E402
 from . import protocol as p  # noqa: E402
+from . import updater as up  # noqa: E402
 from .headset import Headset, HeadsetTimeout, Status  # noqa: E402
 from .protocol import ProtocolError  # noqa: E402
 from .transport import DeviceInfo, TransportError, list_devices, reset_usb  # noqa: E402
@@ -142,6 +143,9 @@ class MaxwellWindow(Adw.ApplicationWindow):
         self.fw_row = Adw.ActionRow(title="Firmware", subtitle="—", subtitle_selectable=True)
         self.fw_btn = Gtk.Button(label="Check for update", valign=Gtk.Align.CENTER)
         self.fw_btn.connect("clicked", self._on_check_firmware)
+        self.update_btn = Gtk.Button(label="Update…", valign=Gtk.Align.CENTER, visible=False)
+        self.update_btn.connect("clicked", lambda *_: UpdateDialog(self).present())
+        self.fw_row.add_suffix(self.update_btn)
         self.fw_row.add_suffix(self.fw_btn)
         status.add(self.fw_row)
         page.add(status)
@@ -305,6 +309,9 @@ class MaxwellWindow(Adw.ApplicationWindow):
         def job():
             if self.info is None:
                 return
+            if up.update_running():
+                GLib.idle_add(self._toast, "A firmware update is running")
+                return
             try:
                 reset_usb(self.info.path)
             except TransportError as e:
@@ -336,6 +343,8 @@ class MaxwellWindow(Adw.ApplicationWindow):
                 self.fw_row.set_subtitle("\n".join(
                     f"{n} {v}: {fw.compare(v, newest)}" for n, v in zip(names, self._versions) if v)
                     or f"Newest listed: {newest}")
+                self.update_btn.set_visible(self.info is not None and self.info.product_id in up.VARIANTS and any(
+                    fw.version_tuple(v) in up.UPDATABLE_FROM for v in self._versions))
             return False
 
         threading.Thread(target=job, daemon=True).start()
@@ -531,6 +540,148 @@ class MaxwellWindow(Adw.ApplicationWindow):
         if self.headset:
             self.headset.close()
             self.headset = None
+
+
+class UpdateDialog(Adw.Window):
+    """Test and install firmware updates. The work runs on the window's worker thread, so nothing else
+    in this app talks to the headset meanwhile."""
+
+    PHASES = {"erase": "Clearing the staging area…", "write": "Copying the update…",
+              "verify": "Reading it back…", "check": "The device is checking it…",
+              "install": "Installing. Don't unplug or switch off anything"}
+
+    def __init__(self, win: MaxwellWindow) -> None:
+        super().__init__(transient_for=win, modal=True, title="Firmware update", default_width=460)
+        self.win = win
+        self.updater: Optional[up.Updater] = None
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=6, margin_bottom=18,
+                      margin_start=18, margin_end=18)
+
+        group = Adw.PreferencesGroup(description=(
+            "Experimental: nobody has reported doing this on a Maxwell 2 ANC yet.\n\n"
+            "The test copies the update to the device and verifies it, but doesn't install it. "
+            "Installing is locked until the test has passed."))
+        self.target_row = Adw.ComboRow(title="Device", model=Gtk.StringList.new(
+            ["Headset (update this first)", "Dongle"]))
+        group.add(self.target_row)
+        box.append(group)
+        self.label = Gtk.Label(wrap=True, xalign=0, selectable=True)
+        self.label.set_text("Take the headset off the charger and keep it close by.")
+        box.append(self.label)
+        self.bar = Gtk.ProgressBar(visible=False)
+        box.append(self.bar)
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        self.cancel_btn = Gtk.Button(label="Cancel", visible=False)
+        self.cancel_btn.connect("clicked", lambda *_: self.updater and self.updater.cancel.set())
+        self.test_btn = Gtk.Button(label="Run test")
+        self.test_btn.add_css_class("suggested-action")
+        self.test_btn.connect("clicked", lambda *_: self._start(install=False))
+        self.install_btn = Gtk.Button(label="Install…")
+        self.install_btn.add_css_class("destructive-action")
+        self.install_btn.connect("clicked", self._confirm)
+        for b in (self.cancel_btn, self.test_btn, self.install_btn):
+            buttons.append(b)
+        box.append(buttons)
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        view.set_content(box)
+        self.set_content(view)
+        self.connect("close-request", self._on_close)
+
+    def _target(self) -> str:
+        return up.TARGETS[self.target_row.get_selected()]
+
+    def _on_close(self, *_) -> bool:
+        if self.updater is None:
+            return False
+        self.updater.cancel.set()  # has no effect once it's installing
+        return True
+
+    def _confirm(self, _btn) -> None:
+        dialog = Adw.MessageDialog(transient_for=self, heading=f"Install on the {self._target()}?",
+                                   body=up.INSTALL_WARNING.format(target=self._target()))
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("install", "Install")
+        dialog.set_response_appearance("install", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", lambda _d, r: self._start(install=True) if r == "install" else None)
+        dialog.present()
+
+    def _start(self, install: bool) -> None:
+        headset, info = self.win.headset, self.win.info
+        if headset is None or info is None:
+            self.label.set_text("The dongle isn't connected.")
+            return
+        target = self._target()
+        last = [None, -1]
+
+        def progress(phase, done, total):
+            percent = done * 100 // total
+            if [phase, percent] != last:
+                last[:] = phase, percent
+                GLib.idle_add(self._show, phase, done / total)
+
+        updater = up.Updater(headset, info, target, on_progress=progress,
+                             log=lambda text: GLib.idle_add(self._say, text))
+        self.updater = updater
+        self._set_running(True)
+        self._say("Checking the device…")
+
+        def job():
+            try:
+                if install:
+                    updater.install()
+                    text = f"Done: the {target} runs {updater.package.version}."
+                    if target == "headset":
+                        text += " Now do the same for the dongle, so that both have the same version."
+                else:
+                    updater.test()
+                    text = (f"Test passed. Nothing was installed: the {target} still runs {updater.installed}.\n\n"
+                            f"Before installing, {up.RESTART[target]} and check that it still works.")
+            except up.Cancelled:
+                text = "Cancelled. Nothing was installed."
+            except up.UpdateError as e:
+                text = f"Stopped: {e}.\n\nNothing was installed."
+            except up.Unconfirmed as e:
+                text = up.UNCONFIRMED.format(target=target, error=e)
+            except Exception as e:
+                traceback.print_exc()
+                text = (up.UNCONFIRMED.format(target=target, error=e) if updater.committed
+                        else f"Stopped: {e}.\n\nNothing was installed.")
+            if updater.committed:
+                self.win._lost(retry_now=True)  # the device rebooted, or may have
+            GLib.idle_add(self._finish, text)
+
+        self.win.worker.submit(job)
+
+    def _say(self, text: str) -> bool:
+        self.label.set_text(text)
+        return False
+
+    def _show(self, phase: str, fraction: float) -> bool:
+        if self.updater is not None:
+            self.label.set_text(self.PHASES[phase])
+            self.bar.set_fraction(fraction)
+            if phase == "install":
+                self.bar.pulse()
+                self.cancel_btn.set_sensitive(False)
+        return False
+
+    def _set_running(self, running: bool) -> None:
+        self.cancel_btn.set_visible(running)
+        self.cancel_btn.set_sensitive(True)
+        self.bar.set_visible(running)
+        self.bar.set_fraction(0)
+        for w in (self.test_btn, self.install_btn, self.target_row):
+            w.set_sensitive(not running)
+
+    def _finish(self, text: str) -> bool:
+        self.updater = None
+        self._set_running(False)
+        self.label.set_text(text)
+        return False
 
 
 class MaxwellApp(Adw.Application):

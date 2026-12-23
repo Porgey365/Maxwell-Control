@@ -46,6 +46,7 @@ ROUTE_LOCAL = 0x00
 ROUTE_HEADSET = 0x80
 
 MARKER = 0x05
+MARKER_FOTA = 0x15  # firmware update messages, see fota.py
 TYPE_REQUEST = 0x5A
 TYPE_RESPONSE = 0x5B
 TYPE_NOTIFICATION = 0x5C
@@ -92,23 +93,24 @@ class ProtocolError(Exception):
 class Message:
     type: int
     body: bytes
+    marker: int = MARKER
 
     @property
     def command(self) -> bytes:
         return self.body[:2]
 
     def to_bytes(self) -> bytes:
-        return build_message(self.type, self.body)
+        return build_message(self.type, self.body, self.marker)
 
     def describe(self) -> str:
         name = TYPE_NAMES.get(self.type, f"type 0x{self.type:02X}")
         return f"{name:<12} {self.body.hex(' ').upper()}"
 
 
-def build_message(msg_type: int, body: bytes) -> bytes:
+def build_message(msg_type: int, body: bytes, marker: int = MARKER) -> bytes:
     if len(body) > 0xFFFF:
         raise ValueError("message body too long")
-    return bytes((MARKER, msg_type, len(body) & 0xFF, len(body) >> 8)) + bytes(body)
+    return bytes((marker, msg_type, len(body) & 0xFF, len(body) >> 8)) + bytes(body)
 
 
 def build_reports(message: bytes, route: int) -> List[bytes]:
@@ -151,18 +153,21 @@ class MessageStream:
     def pop(self) -> Optional[Message]:
         buf = self._buf
         while buf:
-            if buf[0] != MARKER:
+            if buf[0] not in (MARKER, MARKER_FOTA):
                 del buf[0]
                 continue
             if len(buf) < HEADER_SIZE:
                 return None
+            if buf[0] == MARKER_FOTA and buf[1] not in TYPE_NAMES:
+                del buf[0]
+                continue
             size = HEADER_SIZE + (buf[2] | (buf[3] << 8))
             if size > MAX_MESSAGE_SIZE:
                 del buf[0]
                 continue
             if len(buf) < size:
                 return None
-            msg = Message(buf[1], bytes(buf[HEADER_SIZE:size]))
+            msg = Message(buf[1], bytes(buf[HEADER_SIZE:size]), buf[0])
             del buf[:size]
             return msg
         return None

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 import time
 
 from . import NoDeviceError, __version__, open_headset
 from . import firmware as fw
 from . import protocol as p
+from . import updater as up
 from .headset import Headset, HeadsetTimeout, Status
 from .protocol import ProtocolError
 from .transport import HidrawTransport, TransportError, list_audeze_nodes, list_devices, reset_usb
@@ -128,6 +130,11 @@ def build_parser() -> argparse.ArgumentParser:
     fwp = sub.add_parser("firmware", help="print firmware versions")
     fwp.add_argument("--check", action="store_true",
                      help="compare with the newest version Audeze lists online (installs nothing)")
+    fwp.add_argument("--test", choices=up.TARGETS, metavar="headset|dongle",
+                     help="EXPERIMENTAL, Maxwell 2 ANC only: copy the update to the device and verify it, "
+                          "without installing it")
+    fwp.add_argument("--install", choices=up.TARGETS, metavar="headset|dongle",
+                     help="EXPERIMENTAL: install the update. Needs a passed --test first")
     sub.add_parser("doctor", help="test the connection step by step and print a report")
     sub.add_parser("reset", help="reset the dongle's USB port (like replugging it; audio drops briefly)")
 
@@ -178,6 +185,9 @@ def main(argv=None) -> int:
         if target is None:
             print("error: no dongle found", file=sys.stderr)
             return 2
+        if up.update_running():
+            print("error: a firmware update is running", file=sys.stderr)
+            return 1
         try:
             reset_usb(target.path)
         except TransportError as e:
@@ -185,6 +195,11 @@ def main(argv=None) -> int:
             return 1
         print(f"Reset {target.model}. Give it a few seconds, then run 'maxwellctl status'.")
         return 0
+
+    updating = cmd == "firmware" and (args.test or args.install)
+    if updating and not args.device:
+        # Not whatever answers first: it has to be the dongle, even with a USB-C cable plugged in.
+        args.device = next((d.path for d in list_devices() if d.product_id in up.VARIANTS), None)
 
     try:
         headset, info = open_headset(args.device, args.route)
@@ -240,6 +255,65 @@ def _doctor() -> int:
             print(f"  failed USB reads: {transport.poll_errors}")
             h.close()
     return 0 if healthy else 3
+
+
+PHASES = {"erase": "Clearing the staging area", "write": "Copying", "verify": "Reading back",
+          "check": "Checking on the device", "install": "Installing"}
+
+
+def _update(h, info, target, install) -> int:
+    """Exit codes: 1 stopped with nothing installed, 4 sent but not confirmed, 130 cancelled."""
+    last = [None, None]
+
+    def progress(phase, done, total):
+        shown = f"{done} s" if phase == "install" else f"{done * 100 // total}%"
+        if [phase, shown] != last:
+            end = "" if last[0] in (None, phase) else "\n"
+            print(f"{end}\r{PHASES[phase]}… {shown}   ", end="", flush=True)
+            last[:] = phase, shown
+
+    updater = up.Updater(h, info, target, on_progress=progress, log=print)
+
+    def interrupted(*_):
+        if updater.committed:
+            print(f"\nThe {target} is installing the update: it can't be cancelled any more. Leave it on.")
+        else:
+            updater.cancel.set()
+
+    old = signal.signal(signal.SIGINT, interrupted)
+    try:
+        if not install:
+            print(f"TEST for the {target}: copies the update to the device and verifies it. It is NOT installed.")
+            updater.test()
+            print(f"\nTest passed. The {target} still runs {updater.installed}.\n"
+                  f"Before installing: {up.RESTART[target]} and check that it still works.\nThen: maxwellctl firmware --install {target}")
+            return 0
+        print(up.INSTALL_WARNING.format(target=target))
+        signal.signal(signal.SIGINT, old)
+        try:
+            answer = input("Type INSTALL to go on: ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        signal.signal(signal.SIGINT, interrupted)
+        if answer.strip() != "INSTALL":
+            print("\nNothing was done.")
+            return 130
+        updater.install()
+        print(f"\nDone: the {target} runs {updater.package.version}.")
+        if target == "headset":
+            print("Now the dongle, so that both have the same version: maxwellctl firmware --test dongle")
+        return 0
+    except up.Cancelled:
+        print("\nCancelled. Nothing was installed.")
+        return 130
+    except up.UpdateError as e:
+        print(f"\nerror: {e}.\nNothing was installed.", file=sys.stderr)
+        return 1
+    except up.Unconfirmed as e:
+        print(f"\n{up.UNCONFIRMED.format(target=target, error=e)}", file=sys.stderr)
+        return 4
+    finally:
+        signal.signal(signal.SIGINT, old)
 
 
 def _run(cmd, args, h, info) -> int:
@@ -310,6 +384,12 @@ def _run(cmd, args, h, info) -> int:
         v = h.chatmix()
         print(f"{v}/{p.CHATMIX_MAX} ({_chatmix_text(v)})")
         return 0
+
+    if cmd == "firmware" and (args.test or args.install):
+        if args.test and args.install:
+            print("error: choose either --test or --install", file=sys.stderr)
+            return 1
+        return _update(h, info, args.test or args.install, install=bool(args.install))
 
     if cmd == "firmware":
         versions = {}

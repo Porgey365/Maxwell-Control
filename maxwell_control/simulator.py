@@ -4,10 +4,12 @@ behaviour beyond that."""
 
 from __future__ import annotations
 
+import struct
 from collections import deque
 from contextlib import nullcontext
 from typing import Deque, Dict, List
 
+from . import fota as f
 from . import protocol as p
 from .protocol import MessageStream
 
@@ -30,6 +32,12 @@ class SimulatedHeadset:
             p.PARAM_CHATMIX: b"\x0a",
         }
         self.firmware = {p.ROUTE_HEADSET: "1.0.5.6", p.ROUTE_LOCAL: "1.0.5.6-dongle"}
+        # Made-up staging areas that fit around the partitions in Audeze's ANC packages. What a real
+        # ANC device reports isn't known.
+        self.staging = {p.ROUTE_HEADSET: (0x4BC000, 0x29E000), p.ROUTE_LOCAL: (0x263000, 0x194000)}
+        self.flash: Dict[int, Dict[int, bytes]] = {p.ROUTE_HEADSET: {}, p.ROUTE_LOCAL: {}}
+        self.update_open = False
+        self.silent_requests = 0  # unanswered requests left while "rebooting"
         self.requests: List[bytes] = []
         self._out: Deque[bytes] = deque()
         self._in = MessageStream()
@@ -69,14 +77,22 @@ class SimulatedHeadset:
 
     # Behaviour --------------------------------------------------------------------------------
 
-    def _send(self, msg_type: int, body: bytes) -> None:
-        data = p.build_message(msg_type, body)
+    def _send(self, msg_type: int, body: bytes, marker: int = p.MARKER) -> None:
+        data = p.build_message(msg_type, body, marker)
         # Split oddly on purpose so reassembly is exercised.
-        for i in range(0, len(data), 7):
-            self._out.append(data[i:i + 7])
+        step = 7 if len(data) < 100 else p.MAX_FRAGMENT
+        for i in range(0, len(data), step):
+            self._out.append(data[i:i + step])
 
     def _handle(self, body: bytes, route: int) -> None:
         cmd = body[:2]
+        if self.silent_requests:
+            self.silent_requests -= 1
+            return
+        if cmd[1] in (0x04, 0x1C) and cmd != p.CMD_FIRMWARE:
+            if route == p.ROUTE_LOCAL or self.powered_on:
+                self._handle_update(cmd, body[2:], route)
+            return
         if cmd == p.CMD_FIRMWARE:
             text = self.firmware.get(route, "").encode()
             if route == p.ROUTE_HEADSET and not self.powered_on:
@@ -112,3 +128,52 @@ class SimulatedHeadset:
             elif param in self.params and param != p.PARAM_CHATMIX:
                 self.params[param] = bytes(value)
             self._send(p.TYPE_RESPONSE, cmd + bytes((0, param, 0)))
+
+    def _handle_update(self, cmd: bytes, data: bytes, route: int) -> None:
+        flash, (start, length) = self.flash[route], self.staging[route]
+
+        def reply(payload: bytes) -> None:
+            self._send(p.TYPE_RESPONSE, cmd + payload, p.MARKER_FOTA)
+
+        if cmd == f.CMD_STAGING_INFO:
+            reply(struct.pack("<BHII", 0, 0, start, length))
+        elif cmd == f.CMD_PAGE_READ:
+            address = struct.unpack_from("<I", data, 2)[0]
+            reply(struct.pack("<BBHI", 0, 0, 0, address) + flash.get(address, b"\xff" * f.PAGE))
+        elif cmd == f.CMD_START:
+            self.update_open = True
+            reply(b"\x00")
+        elif not self.update_open:
+            self._send(p.TYPE_REQUEST, f.CMD_STOP + b"\x00\x80\x04", p.MARKER_FOTA)
+        elif cmd == f.CMD_ERASE:
+            size, address = struct.unpack_from("<II", data, 1)
+            for a in [a for a in flash if address <= a < address + size]:
+                del flash[a]
+            reply(b"\x00")
+        elif cmd == f.CMD_PAGE_WRITE:
+            crc, address = struct.unpack_from("<BI", data, 2)
+            page = data[7:]
+            ok = crc == f.checksum(page) and start <= address < start + length
+            if ok:
+                flash[address] = page
+            reply(struct.pack("<BBBI", 0 if ok else 0x0A, 0, 1, address))
+        elif cmd == f.CMD_CHECK:
+            reply(b"\x00" if self._staged_package(route) else b"\x01")
+        elif cmd == f.CMD_COMMIT:
+            package = self._staged_package(route)
+            reply(b"\x00" if package else b"\x01")
+            if package:
+                self.firmware[route] = package.version
+                flash.clear()
+                self.update_open = False
+                self.silent_requests = 3
+        else:  # transaction, state
+            reply(b"\x00")
+
+    def _staged_package(self, route: int):
+        data = b"".join(self.flash[route][a] for a in sorted(self.flash[route]))
+        # The padding after the file isn't part of it, and the file doesn't end in FF here.
+        try:
+            return f.parse_package(data.rstrip(b"\xff"))
+        except f.PackageError:
+            return None

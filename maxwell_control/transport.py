@@ -181,6 +181,7 @@ class HidrawTransport:
     def __init__(self, path: str) -> None:
         self.path = path
         self._poll_failures = 0
+        self._sessions = 0
         self.poll_errors = 0  # total, for diagnostics
         try:
             self._fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
@@ -195,7 +196,16 @@ class HidrawTransport:
     @contextmanager
     def session(self) -> Iterator[None]:
         """Hold the device for one request. Replies carry no sequence number, so two of our own
-        processes (the window and a status-bar script, say) would otherwise take each other's."""
+        processes (the window and a status-bar script, say) would otherwise take each other's.
+
+        Can be nested (a firmware update holds it throughout); callers hold Headset's lock."""
+        if self._sessions:
+            self._sessions += 1
+            try:
+                yield
+            finally:
+                self._sessions -= 1
+            return
         deadline = time.monotonic() + LOCK_TIMEOUT
         while True:
             try:
@@ -209,9 +219,11 @@ class HidrawTransport:
                 if time.monotonic() >= deadline:
                     raise TransportError(f"{self.path} is busy (another Maxwell Control process?)") from e
                 time.sleep(0.02)
+        self._sessions = 1
         try:
             yield
         finally:
+            self._sessions = 0
             if self._fd >= 0:
                 try:
                     fcntl.flock(self._fd, fcntl.LOCK_UN)

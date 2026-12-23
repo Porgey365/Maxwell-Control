@@ -140,3 +140,19 @@ def test_firmware_comparison():
     assert "unknown" in fw.compare(None, "v1.0.5.7")
     with pytest.raises(ValueError):
         fw.fetch_newest(0x9999)
+
+
+def test_nested_session_keeps_the_lock():
+    """A firmware update holds the device while making ordinary requests in between."""
+    tr = t.HidrawTransport("/dev/null")
+    other = os.open("/dev/null", os.O_RDWR)
+    try:
+        with tr.session():
+            with tr.session():
+                pass
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(other)
+        tr.close()
